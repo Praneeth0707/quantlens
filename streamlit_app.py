@@ -1,120 +1,238 @@
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from engine import (
-    fetch_market_data,
-    optimize_portfolio,
-    run_monte_carlo_var,
-    run_strategy_backtest,
+import yfinance as yf
+from scipy.optimize import minimize
+
+st.set_page_config(
+    page_title="QuantLens Terminal | Algorithmic Backtester & Risk Engine",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-st.set_page_config(page_title="QuantLens | Algorithmic Backtester & Risk Engine", layout="wide")
-st.title("QuantLens — Algorithmic Trading Backtester & Portfolio Risk Analyzer")
-st.caption("Vectorized Strategy Backtesting • NIFTY 50 Benchmarking • Monte Carlo VaR • SciPy Efficient Frontier")
+st.markdown(
+    """
+    <style>
+    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
+    div[data-testid="stMetric"] {
+        background-color: #0f172a;
+        border: 1px solid #1e293b;
+        padding: 14px 16px;
+        border-radius: 10px;
+    }
+    div[data-testid="stMetricLabel"] { font-size: 0.82rem; color: #94a3b8; }
+    div[data-testid="stMetricValue"] { font-size: 1.35rem; font-weight: 700; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-with st.sidebar:
-    st.header("Backtest Configuration")
-    preset = st.selectbox(
-        "Select Stock / Index",
-        [
-            "RELIANCE.NS (Reliance Industries)",
-            "TCS.NS (Tata Consultancy Services)",
-            "HDFCBANK.NS (HDFC Bank)",
-            "INFY.NS (Infosys)",
-            "^NSEI (NIFTY 50 Index)",
-            "AAPL (Apple Inc.)",
-            "Custom Ticker...",
-        ],
-    )
-    if preset == "Custom Ticker...":
-        ticker = st.text_input("Enter Yahoo Finance Ticker", value="TATAMOTORS.NS").strip().upper()
-    else:
-        ticker = preset.split(" ")[0]
 
-    period = st.selectbox("Historical Window", ["1y", "2y", "5y"], index=1)
-    capital = st.number_input("Initial Capital (INR / USD)", min_value=10000, value=100000, step=10000)
-    strategy = st.selectbox("Trading Strategy", ["SMA Crossover", "RSI Mean Reversion", "Bollinger Bands"])
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_market_data(ticker: str, period: str = "3y") -> pd.DataFrame:
+    try:
+        df = yf.download(ticker, period=period, auto_adjust=True, progress=False)
+        if df is None or df.empty:
+            return pd.DataFrame()
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+        df.index = pd.to_datetime(df.index).tz_localize(None)
+        df = df[~df.index.duplicated(keep="first")].sort_index().dropna(subset=["Close"])
+        return df
+    except Exception:
+        return pd.DataFrame()
 
-    short_win, long_win, rsi_period, bb_window = 20, 50, 14, 20
+
+def run_strategy_backtest(
+    df: pd.DataFrame,
+    strategy: str = "SMA Crossover",
+    short_win: int = 20,
+    long_win: int = 50,
+    rsi_period: int = 14,
+    bb_window: int = 20,
+    initial_capital: float = 100000.0,
+    risk_free_rate: float = 0.065,
+    fee_bps: float = 10.0,
+) -> tuple[pd.DataFrame, dict]:
+    data = df.copy()
+    data["Asset_Return"] = data["Close"].pct_change().fillna(0.0)
+
     if strategy == "SMA Crossover":
-        short_win = st.slider("Fast SMA Window (Days)", 5, 50, 20)
-        long_win = st.slider("Slow SMA Window (Days)", 20, 200, 50)
+        data["SMA_Short"] = data["Close"].rolling(short_win).mean()
+        data["SMA_Long"] = data["Close"].rolling(long_win).mean()
+        data["Signal"] = np.where(data["SMA_Short"] > data["SMA_Long"], 1.0, 0.0)
+        data.loc[data["SMA_Long"].isna(), "Signal"] = 0.0
     elif strategy == "RSI Mean Reversion":
-        rsi_period = st.slider("RSI Lookback Period", 7, 28, 14)
+        delta = data["Close"].diff()
+        gain = delta.clip(lower=0).ewm(alpha=1 / rsi_period, min_periods=rsi_period, adjust=False).mean()
+        loss = (-delta.clip(upper=0)).ewm(alpha=1 / rsi_period, min_periods=rsi_period, adjust=False).mean()
+        rs = gain / loss.replace(0, np.nan)
+        data["RSI"] = 100.0 - (100.0 / (1.0 + rs))
+        sig = np.where(data["RSI"] < 30.0, 1.0, np.where(data["RSI"] > 70.0, 0.0, np.nan))
+        data["Signal"] = pd.Series(sig, index=data.index).ffill().fillna(0.0)
     else:
-        bb_window = st.slider("Bollinger Window (Days)", 10, 50, 20)
+        ma = data["Close"].rolling(bb_window).mean()
+        sd = data["Close"].rolling(bb_window).std()
+        data["BB_Upper"] = ma + 2.0 * sd
+        data["BB_Lower"] = ma - 2.0 * sd
+        sig = np.where(data["Close"] < data["BB_Lower"], 1.0, np.where(data["Close"] > data["BB_Upper"], 0.0, np.nan))
+        data["Signal"] = pd.Series(sig, index=data.index).ffill().fillna(0.0)
 
-tab1, tab2, tab3 = st.tabs(["1. Strategy Backtest vs NIFTY 50", "2. Monte Carlo VaR Simulation", "3. Portfolio Optimizer (SciPy)"])
+    data["Position"] = data["Signal"].shift(1).fillna(0.0)
+    data["Trade_Change"] = data["Position"].diff().abs().fillna(0.0)
 
-with tab1:
-    df = fetch_market_data(ticker, period=period)
-    bench = fetch_market_data("^NSEI", period=period)
+    cost_rate = fee_bps / 10000.0
+    data["Transaction_Cost"] = data["Trade_Change"] * cost_rate
+    data["Strategy_Return"] = (data["Position"] * data["Asset_Return"]) - data["Transaction_Cost"]
 
-    if df.empty:
-        st.error(f"No data returned for ticker '{ticker}'. Check the symbol and try again.")
-    else:
-        bt_df, metrics = run_strategy_backtest(
-            df,
-            strategy=strategy,
-            short_win=short_win,
-            long_win=long_win,
-            rsi_period=rsi_period,
-            bb_window=bb_window,
-            initial_capital=float(capital),
-        )
+    data["Strategy_Equity"] = initial_capital * (1.0 + data["Strategy_Return"]).cumprod()
+    data["BuyHold_Equity"] = initial_capital * (1.0 + data["Asset_Return"]).cumprod()
 
-        # Align NIFTY 50 benchmark to same start date
-        bench_aligned = bench.reindex(bt_df.index).ffill().bfill()
-        bench_equity = float(capital) * (bench_aligned["Close"] / bench_aligned["Close"].iloc[0])
+    rolling_peak = data["Strategy_Equity"].cummax()
+    data["Drawdown_Pct"] = ((data["Strategy_Equity"] - rolling_peak) / rolling_peak) * 100.0
 
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("Final Equity", f"{metrics['Final Equity']:,.0f}", f"{metrics['Total Return (%)']}%")
-        c2.metric("CAGR", f"{metrics['CAGR (%)']}%")
-        c3.metric("Sharpe Ratio", f"{metrics['Sharpe Ratio']}")
-        c4.metric("Max Drawdown", f"{metrics['Max Drawdown (%)']}%")
-        c5.metric("Win Rate", f"{metrics['Win Rate (%)']}%")
+    cal_days = max((data.index[-1] - data.index).days, 1)
+    years = cal_days / 365.25
+    final_eq = float(data["Strategy_Equity"].iloc[-1])
+    total_ret_pct = ((final_eq / initial_capital) - 1.0) * 100.0
+    cagr_pct = (((final_eq / initial_capital) ** (1.0 / years)) - 1.0) * 100.0 if final_eq > 0 else -100.0
 
-        fig_eq = go.Figure()
-        fig_eq.add_trace(go.Scatter(x=bt_df.index, y=bt_df["Strategy_Equity"], name=f"{strategy} Equity", line=dict(color="#10b981", width=2.5)))
-        fig_eq.add_trace(go.Scatter(x=bt_df.index, y=bt_df["BuyHold_Equity"], name=f"{ticker} Buy & Hold", line=dict(color="#6366f1", width=1.8, dash="dot")))
-        fig_eq.add_trace(go.Scatter(x=bt_df.index, y=bench_equity, name="NIFTY 50 Benchmark", line=dict(color="#f59e0b", width=1.8)))
-        fig_eq.update_layout(title=f"Cumulative Equity Curve — {ticker} ({strategy}) vs NIFTY 50", template="plotly_dark", height=420)
-        st.plotly_chart(fig_eq, use_container_width=True)
+    rf_daily = (1.0 + risk_free_rate) ** (1.0 / 252.0) - 1.0
+    excess_ret = data["Strategy_Return"] - rf_daily
+    daily_std = float(data["Strategy_Return"].std(ddof=1))
+    sharpe = (float(excess_ret.mean()) / daily_std) * np.sqrt(252.0) if daily_std > 1e-8 else 0.0
 
-        fig_dd = go.Figure()
-        fig_dd.add_trace(go.Scatter(x=bt_df.index, y=bt_df["Drawdown_Pct"], fill="tozeroy", name="Drawdown (%)", line=dict(color="#ef4444")))
-        fig_dd.update_layout(title="Underwater Drawdown Profile (%)", template="plotly_dark", height=260)
-        st.plotly_chart(fig_dd, use_container_width=True)
+    downside = excess_ret[excess_ret < 0]
+    downside_std = float(downside.std(ddof=1)) if len(downside) > 1 else 0.0
+    sortino = (float(excess_ret.mean()) / downside_std) * np.sqrt(252.0) if downside_std > 1e-8 else 0.0
 
-with tab2:
-    st.subheader("1,000-Path Geometric Monte Carlo Risk Simulation (1-Year Forward)")
-    if not df.empty:
-        paths, var_95 = run_monte_carlo_var(bt_df["Strategy_Return"], initial_capital=float(capital), days=252, simulations=1000)
-        m1, m2 = st.columns(2)
-        m1.metric("95% Value-at-Risk (1-Year VaR)", f"{var_95:,.2f}", help="Maximum expected loss at 95% confidence over 252 trading days")
-        m2.metric("Median Simulated Ending Value", f"{pd.Series(paths[-1]).median():,.2f}")
+    max_dd_pct = float(data["Drawdown_Pct"].min())
 
-        fig_mc = go.Figure()
-        for i in range(60):  # Plot 60 sample trajectories for visual clarity
-            fig_mc.add_trace(go.Scatter(y=paths[:, i], mode="lines", line=dict(width=1, color="rgba(56, 189, 248, 0.22)"), showlegend=False))
-        fig_mc.add_trace(go.Scatter(y=paths.mean(axis=1), mode="lines", name="Mean Trajectory", line=dict(color="#22c55e", width=3)))
-        fig_mc.update_layout(title="Monte Carlo Forward Equity Fan (1,000 Simulations)", xaxis_title="Trading Days Ahead", yaxis_title="Portfolio Value", template="plotly_dark", height=420)
-        st.plotly_chart(fig_mc, use_container_width=True)
+    pos_diff = data["Position"].diff().fillna(0.0)
+    entries = data.index[pos_diff == 1.0].tolist()
+    exits = data.index[pos_diff == -1.0].tolist()
+    if len(entries) > len(exits):
+        exits.append(data.index[-1])
 
-with tab3:
-    st.subheader("Maximum Sharpe Ratio Portfolio Allocation (SciPy SLSQP)")
-    portfolio_tickers = st.multiselect(
-        "Select Assets to Optimize",
-        ["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS", "LT.NS", "AAPL", "MSFT"],
-        default=["RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS"],
-    )
-    if len(portfolio_tickers) >= 2:
-        if st.button("Optimize Portfolio Weights", type="primary"):
-            alloc_df, summary = optimize_portfolio(portfolio_tickers, period=period)
-            s1, s2, s3 = st.columns(3)
-            s1.metric("Expected Annual Return", f"{summary['Expected Annual Return (%)']}%")
-            s2.metric("Annualized Volatility", f"{summary['Annualized Volatility (%)']}%")
-            s3.metric("Optimized Sharpe Ratio", f"{summary['Portfolio Sharpe Ratio']}")
-            st.dataframe(alloc_df, use_container_width=True)
-    else:
-        st.info("Select at least 2 tickers above to compute optimal weights.")
+    trade_returns = [
+        (float(data.loc[ext, "Strategy_Equity"]) / float(data.loc[ent, "Strategy_Equity"])) - 1.0
+        for ent, ext in zip(entries, exits)
+    ]
+
+    total_trades = len(trade_returns)
+    win_rate_pct = (sum(1 for r in trade_returns if r > 0) / total_trades * 100.0) if total_trades > 0 else 0.0
+    total_fees_paid = float((data["Transaction_Cost"] * data["Strategy_Equity"].shift(1).fillna(initial_capital)).sum())
+
+    metrics = {
+        "Final Equity": round(final_eq, 2),
+        "Total Return (%)": round(total_ret_pct, 2),
+        "CAGR (%)": round(cagr_pct, 2),
+        "Sharpe Ratio": round(sharpe, 2),
+        "Sortino Ratio": round(sortino, 2),
+        "Max Drawdown (%)": round(max_dd_pct, 2),
+        "Total Trades": total_trades,
+        "Win Rate (%)": round(win_rate_pct, 2),
+        "Total Fees Paid": round(total_fees_paid, 2),
+    }
+    return data, metrics
+
+
+def compare_with_nifty50(
+    bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_capital: float, risk_free_rate: float = 0.065
+) -> tuple[pd.Series, pd.DataFrame, dict]:
+    if bench_df is None or bench_df.empty:
+        bench_equity = pd.Series(initial_capital, index=bt_df.index)
+        comp_df = pd.DataFrame({"Metric": ["Benchmark Unavailable"], "Your Strategy": ["-"], "NIFTY 50 (^NSEI)": ["-"]})
+        return bench_equity, comp_df, {"Alpha (%)": 0.0, "Beta": 0.0}
+
+    aligned = bench_df[["Close"]].reindex(bt_df.index).ffill().bfill()
+    bench_ret = aligned["Close"].pct_change().fillna(0.0)
+    bench_equity = initial_capital * (1.0 + bench_ret).cumprod()
+
+    cal_days = max((bt_df.index[-1] - bt_df.index).days, 1)
+    years = cal_days / 365.25
+
+    strat_final = float(bt_df["Strategy_Equity"].iloc[-1])
+    bench_final = float(bench_equity.iloc[-1])
+
+    strat_cagr = (((strat_final / initial_capital) ** (1.0 / years)) - 1.0) * 100.0
+    bench_cagr = (((bench_final / initial_capital) ** (1.0 / years)) - 1.0) * 100.0
+
+    rf_daily = (1.0 + risk_free_rate) ** (1.0 / 252.0) - 1.0
+    strat_std = float(bt_df["Strategy_Return"].std(ddof=1))
+    bench_std = float(bench_ret.std(ddof=1))
+
+    strat_sharpe = ((float(bt_df["Strategy_Return"].mean()) - rf_daily) / strat_std * np.sqrt(252.0)) if strat_std > 1e-8 else 0.0
+    bench_sharpe = ((float(bench_ret.mean()) - rf_daily) / bench_std * np.sqrt(252.0)) if bench_std > 1e-8 else 0.0
+
+    bench_dd = float(((bench_equity - bench_equity.cummax()) / bench_equity.cummax() * 100.0).min())
+    strat_dd = float(bt_df["Drawdown_Pct"].min())
+
+    cov_matrix = np.cov(bt_df["Strategy_Return"], bench_ret)
+    var_b = float(np.var(bench_ret, ddof=1))
+    beta = float(cov_matrix / var_b) if var_b > 1e-10 else 0.0
+    alpha_pct = strat_cagr - (risk_free_rate * 100.0 + beta * (bench_cagr - risk_free_rate * 100.0))
+
+    comp_df = pd.DataFrame({
+        "Metric": ["Final Portfolio Value", "Total Return (%)", "CAGR (%)", "Sharpe Ratio", "Max Drawdown (%)"],
+        "Your Strategy": [
+            f"{strat_final:,.2f}",
+            f"{((strat_final / initial_capital) - 1) * 100:.2f}%",
+            f"{strat_cagr:.2f}%",
+            f"{strat_sharpe:.2f}",
+            f"{strat_dd:.2f}%",
+        ],
+        "NIFTY 50 (^NSEI)": [
+            f"{bench_final:,.2f}",
+            f"{((bench_final / initial_capital) - 1) * 100:.2f}%",
+            f"{bench_cagr:.2f}%",
+            f"{bench_sharpe:.2f}",
+            f"{bench_dd:.2f}%",
+        ],
+    })
+    return bench_equity, comp_df, {"Alpha (%)": round(alpha_pct, 2), "Beta": round(beta, 2)}
+
+
+def run_monte_carlo_gbm(
+    daily_returns: pd.Series,
+    initial_capital: float = 100000.0,
+    days: int = 252,
+    simulations: int = 10000,
+) -> tuple[np.ndarray, dict]:
+    rng = np.random.default_rng(42)
+    clean_ret = daily_returns.dropna()
+    mu = float(clean_ret.mean())
+    sigma = float(clean_ret.std(ddof=1))
+
+    drift = mu - 0.5 * (sigma ** 2)
+    shocks = rng.standard_normal((days, simulations))
+    log_returns = drift + sigma * shocks
+    paths = initial_capital * np.exp(np.cumsum(log_returns, axis=0))
+
+    ending_values = paths[-1, :]
+    p1 = float(np.percentile(ending_values, 1))
+    p5 = float(np.percentile(ending_values, 5))
+    p50 = float(np.percentile(ending_values, 50))
+    p95 = float(np.percentile(ending_values, 95))
+
+    var_95 = max(initial_capital - p5, 0.0)
+    var_99 = max(initial_capital - p1, 0.0)
+
+    tail_95 = initial_capital - ending_values[ending_values <= p5]
+    cvar_95 = max(float(tail_95.mean()) if len(tail_95) > 0 else var_95, 0.0)
+
+    tail_99 = initial_capital - ending_values[ending_values <= p1]
+    cvar_99 = max(float(tail_99.mean()) if len(tail_99) > 0 else var_99, 0.0)
+
+    prob_profit = float((ending_values > initial_capital).mean() * 100.0)
+
+    stats = {
+        "95% VaR (1-Yr)": round(var_95, 2),
+        "95% CVaR (Expected Shortfall)": round(cvar_95, 2),
+        "99% VaR (Extreme Tail)": round(var_99, 2),
+        "99% CVaR (Tail ES)": round(cvar_99, 2),
+        "Median Ending Value": round(p50, 2),
+        "95th Percentile (Bull Case)": round(p95, 2),

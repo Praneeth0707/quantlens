@@ -61,7 +61,7 @@ def run_backtest(df: pd.DataFrame, strategy: str, short_w: int, long_w: int, rsi
     d["BH_Eq"] = cap * (1.0 + d["Asset_Ret"]).cumprod()
     d["DD_Pct"] = ((d["Strat_Eq"] - d["Strat_Eq"].cummax()) / d["Strat_Eq"].cummax()) * 100.0
 
-    years = max((d.index[-1] - d.index).days, 1) / 365.25
+    years = max((d.index[-1] - d.index[0]).days, 1) / 365.25
     final_eq = float(d["Strat_Eq"].iloc[-1])
     cagr = (((final_eq / cap) ** (1.0 / years)) - 1.0) * 100.0 if final_eq > 0 else -100.0
     rf_d = (1.0 + rf) ** (1.0 / 252.0) - 1.0
@@ -111,7 +111,7 @@ with t1:
     bt, trades_df, m = run_backtest(df, strategy, short_w, long_w, rsi_p, bb_w, cap, rf, fee_bps)
     b_ret = bench[["Close"]].reindex(bt.index).ffill().bfill()["Close"].pct_change().fillna(0.0)
     b_eq = cap * (1.0 + b_ret).cumprod()
-    years = max((bt.index[-1] - bt.index).days, 1) / 365.25
+    years = max((bt.index[-1] - bt.index[0]).days, 1) / 365.25
     b_cagr = (((float(b_eq.iloc[-1]) / cap) ** (1 / years)) - 1) * 100
 
     c1, c2, c3, c4, c5, c6 = st.columns(6)

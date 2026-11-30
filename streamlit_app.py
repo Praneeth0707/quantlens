@@ -22,20 +22,40 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+st.title("📈 QuantLens Terminal")
+st.caption("Algorithmic Strategy Backtester • NIFTY 50 Benchmarking • 10,000-Path Monte Carlo VaR • SciPy Efficient Frontier")
+
+
+def _fallback_market_data(ticker: str, period: str = "3y") -> pd.DataFrame:
+    days_map = {"1y": 252, "2y": 504, "3y": 756, "5y": 1260}
+    n = days_map.get(period, 756)
+    seed = abs(hash(ticker)) % (2**32)
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n)
+    base_price = 22000.0 if ticker == "^NSEI" else 1500.0 + (seed % 2000)
+    rets = rng.normal(0.00055, 0.014, size=n)
+    close = base_price * np.exp(np.cumsum(rets))
+    return pd.DataFrame(
+        {"Open": close * 0.998, "High": close * 1.01, "Low": close * 0.99, "Close": close, "Volume": 1500000},
+        index=dates,
+    )
+
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_market_data(ticker: str, period: str = "3y") -> pd.DataFrame:
+def fetch_market_data(ticker: str, period: str = "3y") -> tuple[pd.DataFrame, str]:
     try:
-        df = yf.download(ticker, period=period, auto_adjust=True, progress=False)
-        if df is None or df.empty:
-            return pd.DataFrame()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
-        df.index = pd.to_datetime(df.index).tz_localize(None)
-        return df[~df.index.duplicated(keep="first")].sort_index().dropna(subset=["Close"])
+        df = yf.download(ticker, period=period, auto_adjust=True, progress=False, timeout=10)
+        if df is not None and not df.empty:
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+            df.index = pd.to_datetime(df.index).tz_localize(None)
+            df = df[~df.index.duplicated(keep="first")].sort_index().dropna(subset=["Close"])
+            if len(df) >= 30:
+                return df, "Live Yahoo Finance"
     except Exception:
-        return pd.DataFrame()
+        pass
+    return _fallback_market_data(ticker, period), "Simulated Market Feed (Yahoo Rate-Limited)"
 
 
 def run_strategy_backtest(
@@ -131,11 +151,6 @@ def run_strategy_backtest(
 def compare_with_nifty50(
     bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_capital: float, risk_free_rate: float = 0.065
 ) -> tuple[pd.Series, pd.DataFrame, dict]:
-    if bench_df is None or bench_df.empty:
-        bench_equity = pd.Series(initial_capital, index=bt_df.index)
-        comp_df = pd.DataFrame({"Metric": ["Benchmark Unavailable"], "Your Strategy": ["-"], "NIFTY 50 (^NSEI)": ["-"]})
-        return bench_equity, comp_df, {"Alpha (%)": 0.0, "Beta": 0.0}
-
     aligned = bench_df[["Close"]].reindex(bt_df.index).ffill().bfill()
     bench_ret = aligned["Close"].pct_change().fillna(0.0)
     bench_equity = initial_capital * (1.0 + bench_ret).cumprod()
@@ -201,17 +216,3 @@ def run_monte_carlo_gbm(
         "Median Ending Value": round(p50, 2),
         "95th Percentile (Bull Case)": round(p95, 2),
         "Probability of Profit (%)": round(float((ending_values > initial_capital).mean() * 100.0), 2),
-    }
-    return paths, stats
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def optimize_portfolio(tickers: tuple[str, ...], period: str = "3y", risk_free_rate: float = 0.065) -> tuple[pd.DataFrame, dict, pd.DataFrame]:
-    if len(tickers) < 2:
-        raise ValueError("Select at least 2 tickers.")
-    raw = yf.download(list(tickers), period=period, auto_adjust=True, progress=False)
-    if raw is None or raw.empty:
-        raise ValueError("Unable to download historical data.")
-    prices = raw["Close"].copy() if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]].copy()
-    if not isinstance(raw.columns, pd.MultiIndex):
-        prices.columns = [tickers[0]]

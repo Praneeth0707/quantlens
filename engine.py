@@ -36,9 +36,9 @@ def run_strategy_backtest(
     """
     Vectorized backtesting engine with:
     - Zero look-ahead bias (1-day signal shift)
-    - Transaction cost / brokerage slippage deduction
-    - Exact calendar-year CAGR & excess-return Sharpe Ratio
-    - Round-trip trade win rate
+    - Transaction cost / brokerage & STT slippage deduction (bps)
+    - Exact calendar-year CAGR & excess-return Sharpe / Sortino Ratios
+    - Round-trip closed trade Win Rate
     """
     data = df.copy()
     data["Asset_Return"] = data["Close"].pct_change().fillna(0.0)
@@ -58,7 +58,7 @@ def run_strategy_backtest(
         sig = np.where(data["RSI"] < 30.0, 1.0, np.where(data["RSI"] > 70.0, 0.0, np.nan))
         data["Signal"] = pd.Series(sig, index=data.index).ffill().fillna(0.0)
 
-    else:  # Bollinger Bands Mean Reversion
+    else:
         ma = data["Close"].rolling(bb_window).mean()
         sd = data["Close"].rolling(bb_window).std()
         data["BB_Upper"] = ma + 2.0 * sd
@@ -66,13 +66,14 @@ def run_strategy_backtest(
         sig = np.where(data["Close"] < data["BB_Lower"], 1.0, np.where(data["Close"] > data["BB_Upper"], 0.0, np.nan))
         data["Signal"] = pd.Series(sig, index=data.index).ffill().fillna(0.0)
 
-    # Shift position by 1 trading day so trades execute at next day's open/close (no look-ahead bias)
+    # 1-day shift eliminates look-ahead bias
     data["Position"] = data["Signal"].shift(1).fillna(0.0)
     data["Trade_Change"] = data["Position"].diff().abs().fillna(0.0)
 
-    # Deduct transaction cost (basis points) on every entry/exit
+    # Transaction costs deducted on every entry and exit
     cost_rate = fee_bps / 10000.0
-    data["Strategy_Return"] = (data["Position"] * data["Asset_Return"]) - (data["Trade_Change"] * cost_rate)
+    data["Transaction_Cost"] = data["Trade_Change"] * cost_rate
+    data["Strategy_Return"] = (data["Position"] * data["Asset_Return"]) - data["Transaction_Cost"]
 
     # Cumulative Equity Curves
     data["Strategy_Equity"] = initial_capital * (1.0 + data["Strategy_Return"]).cumprod()
@@ -89,20 +90,20 @@ def run_strategy_backtest(
     total_ret_pct = ((final_eq / initial_capital) - 1.0) * 100.0
     cagr_pct = (((final_eq / initial_capital) ** (1.0 / years)) - 1.0) * 100.0 if final_eq > 0 else -100.0
 
-    # Excess-Return Annualized Sharpe Ratio (Rf = 6.5% default for India)
+    # Excess-Return Annualized Sharpe Ratio
     rf_daily = (1.0 + risk_free_rate) ** (1.0 / 252.0) - 1.0
     excess_ret = data["Strategy_Return"] - rf_daily
     daily_std = float(data["Strategy_Return"].std(ddof=1))
     sharpe = (float(excess_ret.mean()) / daily_std) * np.sqrt(252.0) if daily_std > 1e-8 else 0.0
 
-    # Sortino Ratio (downside deviation only)
+    # Sortino Ratio
     downside = excess_ret[excess_ret < 0]
     downside_std = float(downside.std(ddof=1)) if len(downside) > 1 else 0.0
     sortino = (float(excess_ret.mean()) / downside_std) * np.sqrt(252.0) if downside_std > 1e-8 else 0.0
 
     max_dd_pct = float(data["Drawdown_Pct"].min())
 
-    # Round-Trip Closed Trade Win Rate
+    # Round-Trip Closed Trade Metrics
     pos_diff = data["Position"].diff().fillna(0.0)
     entries = data.index[pos_diff == 1.0].tolist()
     exits = data.index[pos_diff == -1.0].tolist()
@@ -117,6 +118,7 @@ def run_strategy_backtest(
 
     total_trades = len(trade_returns)
     win_rate_pct = (sum(1 for r in trade_returns if r > 0) / total_trades * 100.0) if total_trades > 0 else 0.0
+    total_fees_paid = float((data["Transaction_Cost"] * data["Strategy_Equity"].shift(1).fillna(initial_capital)).sum())
 
     metrics = {
         "Final Equity": round(final_eq, 2),
@@ -127,12 +129,20 @@ def run_strategy_backtest(
         "Max Drawdown (%)": round(max_dd_pct, 2),
         "Total Trades": total_trades,
         "Win Rate (%)": round(win_rate_pct, 2),
+        "Total Fees Paid": round(total_fees_paid, 2),
     }
     return data, metrics
 
 
-def compare_with_nifty50(bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_capital: float, risk_free_rate: float = 0.065) -> tuple[pd.Series, pd.DataFrame, dict]:
-    """Aligns strategy dates with NIFTY 50 (^NSEI) and computes Alpha, Beta, and comparative metrics."""
+def compare_with_nifty50(
+    bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_capital: float, risk_free_rate: float = 0.065
+) -> tuple[pd.Series, pd.DataFrame, dict]:
+    """Aligns strategy dates with NIFTY 50 (^NSEI) and computes Jensen's Alpha, CAPM Beta, and comparative metrics."""
+    if bench_df is None or bench_df.empty:
+        bench_equity = pd.Series(initial_capital, index=bt_df.index)
+        comp_df = pd.DataFrame({"Metric": ["Benchmark Unavailable"], "Your Strategy": ["-"], "NIFTY 50 (^NSEI)": ["-"]})
+        return bench_equity, comp_df, {"Alpha (%)": 0.0, "Beta": 0.0}
+
     aligned = bench_df[["Close"]].reindex(bt_df.index).ffill().bfill()
     bench_ret = aligned["Close"].pct_change().fillna(0.0)
     bench_equity = initial_capital * (1.0 + bench_ret).cumprod()
@@ -156,10 +166,9 @@ def compare_with_nifty50(bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_ca
     bench_dd = float(((bench_equity - bench_equity.cummax()) / bench_equity.cummax() * 100.0).min())
     strat_dd = float(bt_df["Drawdown_Pct"].min())
 
-    # CAPM Beta & Annualized Jensen's Alpha
-    cov = np.cov(bt_df["Strategy_Return"], bench_ret)[0, 1]
-    var_b = np.var(bench_ret, ddof=1)
-    beta = (cov / var_b) if var_b > 1e-10 else 0.0
+    cov_matrix = np.cov(bt_df["Strategy_Return"], bench_ret)
+    var_b = float(np.var(bench_ret, ddof=1))
+    beta = float(cov_matrix[0, 1] / var_b) if var_b > 1e-10 else 0.0
     alpha_pct = strat_cagr - (risk_free_rate * 100.0 + beta * (bench_cagr - risk_free_rate * 100.0))
 
     comp_df = pd.DataFrame({
@@ -179,7 +188,7 @@ def compare_with_nifty50(bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_ca
             f"{bench_dd:.2f}%",
         ],
     })
-    alpha_beta = {"Alpha (%)": round(alpha_pct, 2), "Beta": round(float(beta), 2)}
+    alpha_beta = {"Alpha (%)": round(alpha_pct, 2), "Beta": round(beta, 2)}
     return bench_equity, comp_df, alpha_beta
 
 
@@ -191,40 +200,32 @@ def run_monte_carlo_gbm(
 ) -> tuple[np.ndarray, dict]:
     """
     Runs 10,000 Geometric Brownian Motion (GBM) forward simulations.
-    Returns simulated paths matrix (days x 10,000) and institutional risk metrics (95% VaR & CVaR).
+    Reports 95% & 99% Value-at-Risk (VaR) and Conditional VaR (Expected Shortfall).
     """
     rng = np.random.default_rng(42)
     clean_ret = daily_returns.dropna()
     mu = float(clean_ret.mean())
     sigma = float(clean_ret.std(ddof=1))
 
-    # GBM exact log-normal step: exp((mu - 0.5*sigma^2)*dt + sigma*sqrt(dt)*Z)
     drift = mu - 0.5 * (sigma ** 2)
     shocks = rng.standard_normal((days, simulations))
     log_returns = drift + sigma * shocks
     paths = initial_capital * np.exp(np.cumsum(log_returns, axis=0))
 
     ending_values = paths[-1, :]
+    p1 = float(np.percentile(ending_values, 1))
     p5 = float(np.percentile(ending_values, 5))
     p50 = float(np.percentile(ending_values, 50))
     p95 = float(np.percentile(ending_values, 95))
 
     var_95 = max(initial_capital - p5, 0.0)
-    tail_losses = initial_capital - ending_values[ending_values <= p5]
-    cvar_95 = max(float(tail_losses.mean()) if len(tail_losses) > 0 else var_95, 0.0)
+    var_99 = max(initial_capital - p1, 0.0)
+
+    tail_95 = initial_capital - ending_values[ending_values <= p5]
+    cvar_95 = max(float(tail_95.mean()) if len(tail_95) > 0 else var_95, 0.0)
+
+    tail_99 = initial_capital - ending_values[ending_values <= p1]
+    cvar_99 = max(float(tail_99.mean()) if len(tail_99) > 0 else var_99, 0.0)
+
     prob_profit = float((ending_values > initial_capital).mean() * 100.0)
 
-    stats = {
-        "95% VaR (1-Yr)": round(var_95, 2),
-        "95% CVaR (Expected Shortfall)": round(cvar_95, 2),
-        "Median Ending Value": round(p50, 2),
-        "95th Percentile (Bull Case)": round(p95, 2),
-        "Probability of Profit (%)": round(prob_profit, 2),
-    }
-    return paths, stats
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def optimize_portfolio(tickers: tuple[str, ...], period: str = "3y", risk_free_rate: float = 0.065) -> tuple[pd.DataFrame, dict, pd.DataFrame]:
-    """
-    Computes:

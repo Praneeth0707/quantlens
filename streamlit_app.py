@@ -6,39 +6,19 @@ import yfinance as yf
 from scipy.optimize import minimize
 
 st.set_page_config(page_title="QuantLens Terminal", page_icon="📈", layout="wide")
-
-st.markdown(
-    """
-    <style>
-    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
-    div[data-testid="stMetric"] {
-        background-color: #0f172a;
-        border: 1px solid #1e293b;
-        padding: 14px 16px;
-        border-radius: 10px;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
 st.title("📈 QuantLens Terminal")
-st.caption("Algorithmic Strategy Backtester • NIFTY 50 Benchmarking • 10,000-Path Monte Carlo VaR • SciPy Efficient Frontier")
+st.caption("Algorithmic Strategy Backtester • NIFTY 50 Benchmarking • 10,000-Path Monte Carlo VaR • Efficient Frontier")
 
 
-def _fallback_market_data(ticker: str, period: str = "3y") -> pd.DataFrame:
-    days_map = {"1y": 252, "2y": 504, "3y": 756, "5y": 1260}
-    n = days_map.get(period, 756)
+def fallback_data(ticker: str, period: str = "3y") -> pd.DataFrame:
+    days_map = dict(y1=252, y2=504, y3=756, y5=1260)
+    n = days_map.get("y" + period[0], 756)
     seed = abs(hash(ticker)) % (2**32)
     rng = np.random.default_rng(seed)
     dates = pd.bdate_range(end=pd.Timestamp.today().normalize(), periods=n)
-    base_price = 22000.0 if ticker == "^NSEI" else 1500.0 + (seed % 2000)
-    rets = rng.normal(0.00055, 0.014, size=n)
-    close = base_price * np.exp(np.cumsum(rets))
-    return pd.DataFrame(
-        {"Open": close * 0.998, "High": close * 1.01, "Low": close * 0.99, "Close": close, "Volume": 1500000},
-        index=dates,
-    )
+    base = 22000.0 if ticker == "^NSEI" else 1500.0 + (seed % 2000)
+    close = base * np.exp(np.cumsum(rng.normal(0.00055, 0.014, size=n)))
+    return pd.DataFrame(dict(Open=close * 0.998, High=close * 1.01, Low=close * 0.99, Close=close, Volume=1500000), index=dates)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -55,7 +35,7 @@ def fetch_market_data(ticker: str, period: str = "3y") -> tuple[pd.DataFrame, st
                 return df, "Live Yahoo Finance"
     except Exception:
         pass
-    return _fallback_market_data(ticker, period), "Simulated Market Feed (Yahoo Rate-Limited)"
+    return fallback_data(ticker, period), "Simulated Market Feed (Offline/Rate-Limited Fallback)"
 
 
 def run_strategy_backtest(
@@ -134,23 +114,21 @@ def run_strategy_backtest(
     win_rate_pct = (sum(1 for r in trade_returns if r > 0) / total_trades * 100.0) if total_trades > 0 else 0.0
     total_fees_paid = float((data["Transaction_Cost"] * data["Strategy_Equity"].shift(1).fillna(initial_capital)).sum())
 
-    metrics = {
-        "Final Equity": round(final_eq, 2),
-        "Total Return (%)": round(total_ret_pct, 2),
-        "CAGR (%)": round(cagr_pct, 2),
-        "Sharpe Ratio": round(sharpe, 2),
-        "Sortino Ratio": round(sortino, 2),
-        "Max Drawdown (%)": round(float(data["Drawdown_Pct"].min()), 2),
-        "Total Trades": total_trades,
-        "Win Rate (%)": round(win_rate_pct, 2),
-        "Total Fees Paid": round(total_fees_paid, 2),
-    }
+    metrics = dict(
+        final_eq=round(final_eq, 2),
+        total_ret=round(total_ret_pct, 2),
+        cagr=round(cagr_pct, 2),
+        sharpe=round(sharpe, 2),
+        sortino=round(sortino, 2),
+        max_dd=round(float(data["Drawdown_Pct"].min()), 2),
+        trades=total_trades,
+        win_rate=round(win_rate_pct, 2),
+        fees=round(total_fees_paid, 2),
+    )
     return data, metrics
 
 
-def compare_with_nifty50(
-    bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_capital: float, risk_free_rate: float = 0.065
-) -> tuple[pd.Series, pd.DataFrame, dict]:
+def compare_with_nifty50(bt_df: pd.DataFrame, bench_df: pd.DataFrame, initial_capital: float, risk_free_rate: float = 0.065):
     aligned = bench_df[["Close"]].reindex(bt_df.index).ffill().bfill()
     bench_ret = aligned["Close"].pct_change().fillna(0.0)
     bench_equity = initial_capital * (1.0 + bench_ret).cumprod()
@@ -178,23 +156,26 @@ def compare_with_nifty50(
     beta = float(cov_matrix[0, 1] / var_b) if var_b > 1e-10 else 0.0
     alpha_pct = strat_cagr - (risk_free_rate * 100.0 + beta * (bench_cagr - risk_free_rate * 100.0))
 
-    comp_df = pd.DataFrame({
-        "Metric": ["Final Portfolio Value", "Total Return (%)", "CAGR (%)", "Sharpe Ratio", "Max Drawdown (%)"],
-        "Your Strategy": [f"{strat_final:,.2f}", f"{((strat_final / initial_capital) - 1) * 100:.2f}%", f"{strat_cagr:.2f}%", f"{strat_sharpe:.2f}", f"{strat_dd:.2f}%"],
-        "NIFTY 50 (^NSEI)": [f"{bench_final:,.2f}", f"{((bench_final / initial_capital) - 1) * 100:.2f}%", f"{bench_cagr:.2f}%", f"{bench_sharpe:.2f}", f"{bench_dd:.2f}%"],
-    })
-    return bench_equity, comp_df, {"Alpha (%)": round(alpha_pct, 2), "Beta": round(beta, 2)}
+    comp_df = pd.DataFrame(
+        [
+            ["Final Portfolio Value", f"{strat_final:,.2f}", f"{bench_final:,.2f}"],
+            ["Total Return (%)", f"{((strat_final / initial_capital) - 1) * 100:.2f}%", f"{((bench_final / initial_capital) - 1) * 100:.2f}%"],
+            ["CAGR (%)", f"{strat_cagr:.2f}%", f"{bench_cagr:.2f}%"],
+            ["Sharpe Ratio", f"{strat_sharpe:.2f}", f"{bench_sharpe:.2f}"],
+            ["Max Drawdown (%)", f"{strat_dd:.2f}%", f"{bench_dd:.2f}%"],
+        ],
+        columns=["Metric", "Your Strategy", "NIFTY 50 (^NSEI)"],
+    )
+    return bench_equity, comp_df, dict(alpha=round(alpha_pct, 2), beta=round(beta, 2))
 
 
-def run_monte_carlo_gbm(
-    daily_returns: pd.Series, initial_capital: float = 100000.0, days: int = 252, simulations: int = 10000
-) -> tuple[np.ndarray, dict]:
+def run_monte_carlo_gbm(daily_returns: pd.Series, initial_capital: float = 100000.0, days: int = 252, simulations: int = 10000):
     rng = np.random.default_rng(42)
     clean_ret = daily_returns.dropna()
     mu = float(clean_ret.mean())
     sigma = float(clean_ret.std(ddof=1))
 
-    drift = mu - 0.5 * (sigma ** 2)
+    drift = mu - 0.5 * (sigma**2)
     shocks = rng.standard_normal((days, simulations))
     paths = initial_capital * np.exp(np.cumsum(drift + sigma * shocks, axis=0))
 
@@ -208,11 +189,28 @@ def run_monte_carlo_gbm(
     var_99 = max(initial_capital - p1, 0.0)
     tail_95 = initial_capital - ending_values[ending_values <= p5]
     cvar_95 = max(float(tail_95.mean()) if len(tail_95) > 0 else var_95, 0.0)
+    prob_profit = round(float((ending_values > initial_capital).mean() * 100.0), 2)
 
-    stats = {
-        "95% VaR (1-Yr)": round(var_95, 2),
-        "95% CVaR (Expected Shortfall)": round(cvar_95, 2),
-        "99% VaR (Extreme Tail)": round(var_99, 2),
-        "Median Ending Value": round(p50, 2),
-        "95th Percentile (Bull Case)": round(p95, 2),
-        "Probability of Profit (%)": round(float((ending_values > initial_capital).mean() * 100.0), 2),
+    stats = dict(
+        var_95=round(var_95, 2),
+        cvar_95=round(cvar_95, 2),
+        var_99=round(var_99, 2),
+        median=round(p50, 2),
+        bull_95=round(p95, 2),
+        prob_profit=prob_profit,
+    )
+    return paths, stats
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def optimize_portfolio(tickers: tuple[str, ...], period: str = "3y", risk_free_rate: float = 0.065):
+    if len(tickers) < 2:
+        raise ValueError("Select at least 2 tickers.")
+    price_dict = dict()
+    for t in tickers:
+        df_t, _ = fetch_market_data(t, period=period)
+        if not df_t.empty:
+            price_dict[t] = df_t["Close"]
+    prices = pd.DataFrame(price_dict).dropna()
+    valid_tickers = list(prices.columns)
+    if len(valid_tickers) < 2:
